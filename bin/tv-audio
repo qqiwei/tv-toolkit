@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# tv-audio — 在 Mac 上接收电视推来的音频，输出到系统当前声音设备（可在系统声音里选蓝牙耳机）
+#
+#   tv-audio                      # 直接运行（首次会自动编译）
+#   tv-audio --buffer-ms 60 -v    # 更低的预缓冲 + 细节日志
+#   tv-audio --extra-latency-ms 40
+#
+# 依赖：macOS 13+、Xcode Command Line Tools（swiftc）。第一次运行会在
+# audio-relay/.build 下编译一个本机可执行文件，之后直接启动。
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]:-$0}"
+while [ -L "$SELF" ]; do
+  DIR="$(cd -P "$(dirname "$SELF")" && pwd)"
+  SELF="$(readlink "$SELF")"
+  case "$SELF" in /*) ;; *) SELF="$DIR/$SELF" ;; esac
+done
+
+BIN_DIR="$(cd -P "$(dirname "$SELF")" && pwd)"
+PKG_DIR="$(cd "$BIN_DIR/../audio-relay" && pwd)"
+BIN="$PKG_DIR/.build/release/tv-audio"
+
+if [ ! -x "$BIN" ] || [ -n "$(find "$PKG_DIR/Sources" -newer "$BIN" -print -quit 2>/dev/null)" ]; then
+  echo "tv-audio: 正在编译（首次约需十几秒）…" >&2
+  swift build -c release --package-path "$PKG_DIR" >&2
+fi
+
+exec "$BIN" "$@"

@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# tv-push —— 推文件到电视/盒子（tv-toolkit）
+#
+# 通道优先级（自动选择）：
+#   1. adb —— 5555 开着：APK 直接 `adb install`（免电视端确认），其他文件 adb push
+#   2. ssh —— 2222 开着：rsync（仅当远端有）→ scp（兜底）
+#
+# 主机解析：TV_HOST env > 配置 > 缓存 > 局域网发现（adb:5555 / ssh:2222）
+#
+# 配置（按优先级）：环境变量 > ~/.config/tv-toolkit/config
+#   TV_HOST      电视 IP            默认自动发现
+#   TV_ADB_PORT  ADB 端口           默认 5555
+#   TV_SSH_PORT  SSH 端口           默认 2222
+#   TV_SSH_USER  SSH 用户           默认 root
+#   TV_PUSH_DIR  ssh 通道目标目录   默认 /sdcard/Download
+#   TV_SUBNET    扫描网段（可选，传给 lan-scan）
+#   TV_ADB       adb 二进制路径（可选）
+#
+# 用法:
+#   tv-push app.apk                    # 自动选通道
+#   tv-push dir1 dir2 file.zip         # 目录走 adb 或 ssh（rsync 可用才用，否则 scp）
+#   tv-push --adb file.apk             # 强制走 adb
+#   tv-push -h <电视IP> app.apk       # 指定电视 IP（会记住；IP 由 DHCP 分配，示例值非固定）
+#   tv-push -d /data/local/tmp x.zip   # 指定远端目录（ssh 通道）
+set -uo pipefail
+
+SELF="${BASH_SOURCE[0]:-$0}"
+while [ -L "${SELF}" ]; do
+  DIR="$(cd -P "$(dirname "${SELF}")" && pwd)"
+  SELF="$(readlink "${SELF}")"
+  case "${SELF}" in /*) ;; *) SELF="${DIR}/${SELF}" ;; esac
+done
+# shellcheck source=lib.sh
+. "$(cd -P "$(dirname "${SELF}")" && pwd)/lib.sh"
+
+FORCE_ADB=0
+CLI_HOST=""
+FILES=()
+
+usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h) CLI_HOST="$2"; shift 2 ;;
+    -p) SSH_PORT="$2"; shift 2 ;;
+    -u) SSH_USER="$2"; shift 2 ;;
+    -d) REMOTE_DIR="$2"; shift 2 ;;
+    --adb) FORCE_ADB=1; shift ;;
+    --help|-?) usage ;;
+    -*) echo "tv-push: 未知参数 $1" >&2; usage ;;
+    *) FILES+=("$1"); shift ;;
+  esac
+done
+
+[ ${#FILES[@]} -eq 0 ] && { echo "tv-push: 没有要推送的文件" >&2; usage; }
+
+tv_resolve "${CLI_HOST}" auto
+echo "tv-push → ${TV_IP}（来源: ${TV_SRC} · adb:${ADB_PORT} ssh:${SSH_PORT}）"
+
+SSH_TARGET="${SSH_USER}@${TV_IP}"
+SSH_OPTS=(-p "${SSH_PORT}" -o ConnectTimeout=4 -o StrictHostKeyChecking=accept-new)
+SCP_OPTS=(-P "${SSH_PORT}" -o ConnectTimeout=4 -o StrictHostKeyChecking=accept-new)
+
+# rsync 在 /sdcard 上的必要参数：
+#   --inplace（FUSE 不允许临时文件改名） --no-perms/--no-owner/--no-group/--no-times（FUSE 不允许改属性）
+RSYNC_FLAGS=(-av --inplace --no-perms --no-owner --no-group --no-times --omit-dir-times)
+
+ADB_BIN="$(find_adb || true)"
+ADB_SERIAL=""
+
+ok=0
+fail=0
+
+# —— 通道选择 ——
+SSH_UP=0
+port_open "${TV_IP}" "${SSH_PORT}" && SSH_UP=1
+
+if [ "${FORCE_ADB}" -eq 1 ]; then
+  CHANNEL=adb
+elif [ -n "${ADB_BIN}" ] && adb_ready "${TV_IP}"; then
+  CHANNEL=adb
+  ADB_SERIAL="${TV_IP}:${ADB_PORT}"
+elif [ "${SSH_UP}" -eq 1 ]; then
+  CHANNEL=ssh
+else
+  CHANNEL=none
+fi
+
+if [ "${FORCE_ADB}" -eq 1 ] && ! { [ -n "${ADB_BIN}" ] && adb_ready "${TV_IP}"; }; then
+  echo "" >&2
+  echo "✘ adb 通道不可用（${ADB_PORT} 未开放或 connect 失败）。" >&2
+  echo "  先在电视上开启网络调试（见 tools/README.md 的 adb-bringup）。" >&2
+  exit 1
+fi
+
+if [ "${CHANNEL}" = "none" ]; then
+  echo "" >&2
+  echo "✘ ${TV_IP} 的 ${ADB_PORT}(adb) 和 ${SSH_PORT}(ssh) 都没开放。" >&2
+  echo "  先恢复任一通道（网络 adb / SimpleSSHD），或用 -h 指定其他设备。" >&2
+  exit 1
+fi
+
+case "${CHANNEL}" in
+  adb) echo "· 通道: adb（APK 直装，免电视确认）" ;;
+  ssh) echo "· 通道: ssh（rsync 可用才用，否则 scp）→ ${REMOTE_DIR}" ;;
+esac
+
+# 远端的 rsync 是否存在，只探一次；没有就直接走 scp，避免每个文件都白等一次失败。
+HAVE_REMOTE_RSYNC=0
+if [ "${CHANNEL}" = "ssh" ] && command -v rsync >/dev/null 2>&1; then
+  if ssh "${SSH_OPTS[@]}" "${SSH_TARGET}" 'command -v rsync >/dev/null 2>&1'; then
+    HAVE_REMOTE_RSYNC=1
+  fi
+fi
+
+for f in "${FILES[@]}"; do
+  if [ ! -e "${f}" ]; then
+    echo "  ✘ ${f} · 文件不存在" >&2
+    fail=$((fail+1))
+    continue
+  fi
+
+  if [ "${CHANNEL}" = "adb" ]; then
+    if is_apk "${f}"; then
+      if "${ADB_BIN}" -s "${ADB_SERIAL}" install -r "${f}" >/tmp/tvpush_adb.log 2>&1; then
+        echo "  ✔ $(basename "${f}") · 已安装到电视"
+        ok=$((ok+1))
+      else
+        tail -3 /tmp/tvpush_adb.log | sed 's/^/    /' >&2
+        echo "  ✘ $(basename "${f}") · adb install 失败" >&2
+        fail=$((fail+1))
+      fi
+    else
+      if "${ADB_BIN}" -s "${ADB_SERIAL}" push "${f}" "${REMOTE_DIR}/" >/tmp/tvpush_adb.log 2>&1; then
+        echo "  ✔ $(basename "${f}") · adb push → ${REMOTE_DIR}"
+        ok=$((ok+1))
+      else
+        tail -3 /tmp/tvpush_adb.log | sed 's/^/    /' >&2
+        echo "  ✘ $(basename "${f}") · adb push 失败" >&2
+        fail=$((fail+1))
+      fi
+    fi
+    continue
+  fi
+
+  # ssh 通道：远端有 rsync 才试，否则直接 scp
+  if [ "${HAVE_REMOTE_RSYNC}" = 1 ] \
+      && rsync "${RSYNC_FLAGS[@]}" -e "ssh ${SSH_OPTS[*]}" \
+           -- "${f}" "${SSH_TARGET}:${REMOTE_DIR}/" >/dev/null 2>&1; then
+    echo "  ✔ $(basename "${f}") · rsync → ${REMOTE_DIR}"
+    ok=$((ok+1))
+  elif scp "${SCP_OPTS[@]}" -r -- "${f}" "${SSH_TARGET}:${REMOTE_DIR}/" >/dev/null 2>&1; then
+    echo "  ✔ $(basename "${f}") · scp → ${REMOTE_DIR}"
+    ok=$((ok+1))
+  else
+    echo "  ✘ $(basename "${f}") · ssh 通道失败（rsync 与 scp 都不行）" >&2
+    fail=$((fail+1))
+  fi
+done
+
+echo "完成：成功 ${ok} · 失败 ${fail}"
+[ "${fail}" -eq 0 ] && exit 0 || exit 1

@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# tv-remote — 在 Mac 终端里当电视遥控器
+#
+#   tv-remote                 # 交互模式：方向键 / Enter=OK / Backspace=返回 / m=菜单 / p=电源
+#   tv-remote up down ok      # 一次性发几个键（脚本/自动化用）
+#   tv-remote -h 192.168.1.10  # 指定电视 IP
+#
+# 交互键位：
+#   ↑ ↓ ← →        方向（和遥控器一致）
+#   Enter          OK
+#   Backspace/Esc  返回
+#   m              菜单（MENU）
+#   p              电源（关机/开机）
+#   h              主页    空格：播放/暂停    + / -：音量
+#   0-9            数字键
+#   q / Ctrl-C     退出
+#
+# 原理：先推一个常驻的 tvkey.dex，用 adb shell 以 shell 身份 app_process 起来，
+# 之后每按一个键只往它的 stdin 写一行 keycode —— 避免每次 `input keyevent`
+# 都启动一个 JVM（这台电视上要 0.6 秒）。
+set -uo pipefail
+
+SELF="${BASH_SOURCE[0]:-$0}"
+while [ -L "$SELF" ]; do
+  DIR="$(cd -P "$(dirname "$SELF")" && pwd)"
+  SELF="$(readlink "$SELF")"
+  case "$SELF" in /*) ;; *) SELF="$DIR/$SELF" ;; esac
+done
+BIN_DIR="$(cd -P "$(dirname "$SELF")" && pwd)"
+# shellcheck source=lib.sh
+. "${BIN_DIR}/lib.sh"
+
+usage() {
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+key_help() {
+  cat <<'EOF'
+  方向键          上/下/左/右
+  Enter           OK
+  Backspace/Esc   返回
+  m               菜单
+  p               电源（关机/开机）
+  h               主页
+  空格            播放/暂停
+  + / -           音量加/减
+  0-9             数字
+  q / Ctrl-C      退出
+EOF
+}
+
+name_to_code() {
+  local k
+  k="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "${k}" in
+    up) echo 19 ;;
+    down) echo 20 ;;
+    left) echo 21 ;;
+    right) echo 22 ;;
+    ok|center|select) echo 23 ;;
+    enter) echo 66 ;;
+    back|return) echo 4 ;;
+    menu) echo 82 ;;
+    power|off|sleep) echo 26 ;;
+    home) echo 3 ;;
+    play|playpause) echo 85 ;;
+    mute) echo 164 ;;
+    volup|vup) echo 24 ;;
+    voldown|vdown) echo 25 ;;
+    [0-9]) echo $((7 + ${k})) ;;
+    ''|*[!0-9]*) return 1 ;;
+    *) echo "${k}" ;;
+  esac
+}
+
+HOST=""
+KEYS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--host)
+      [ $# -ge 2 ] || { echo "tv-remote: $1 需要一个 IP" >&2; exit 1; }
+      HOST="$2"; shift 2 ;;
+    --help|-?)
+      usage; exit 0 ;;
+    --list)
+      key_help; exit 0 ;;
+    --)
+      shift; KEYS+=("$@"); break ;;
+    -*)
+      echo "tv-remote: 未知参数 $1" >&2; usage >&2; exit 1 ;;
+    *)
+      KEYS+=("$1"); shift ;;
+  esac
+done
+
+tv_resolve "${HOST}" auto
+
+ADB_BIN="$(find_adb)" || {
+  echo "✘ 没找到 adb（Android platform-tools）" >&2
+  exit 1
+}
+if ! adb_ready "${TV_IP}"; then
+  echo "✘ ${TV_IP} 的 adb(5555) 不可用。" >&2
+  echo "  在电视上打开 ADB Starter，或先执行：tv-sh --recover" >&2
+  exit 3
+fi
+SERIAL="${TV_IP}:${ADB_PORT}"
+echo "· ${TV_IP} · adb · 遥控器" >&2
+
+# ---- 一次性模式：直接走 input（每次约 0.6s，但可靠、无启动竞态） ----
+if [ ${#KEYS[@]} -gt 0 ]; then
+  for key in "${KEYS[@]}"; do
+    code="$(name_to_code "${key}")" || {
+      echo "tv-remote: 不认识的键：${key}" >&2
+      exit 1
+    }
+    "${ADB_BIN}" -s "${SERIAL}" shell input keyevent "${code}" >/dev/null 2>&1 || {
+      echo "✘ 注入失败：${key}" >&2
+      exit 1
+    }
+  done
+  exit 0
+fi
+
+if [ ! -t 0 ]; then
+  echo "tv-remote: 交互模式需要终端；一次性用法：tv-remote up down ok" >&2
+  exit 1
+fi
+
+# ---- 交互模式：常驻注入器 ----
+HELPER_SRC="${BIN_DIR}/../tools/tvkey/Main.java"
+HELPER_DEX="${BIN_DIR}/../tools/tvkey/build/tvkey.dex"
+if [ ! -f "${HELPER_DEX}" ] || [ "${HELPER_SRC}" -nt "${HELPER_DEX}" ]; then
+  echo "· 构建 tvkey.dex …" >&2
+  bash "${BIN_DIR}/../tools/tvkey/build.sh" >&2 || exit 1
+fi
+"${ADB_BIN}" -s "${SERIAL}" push "${HELPER_DEX}" /data/local/tmp/tvkey.dex >/dev/null 2>&1 || {
+  echo "✘ 推送 tvkey.dex 失败" >&2
+  exit 1
+}
+
+FIFO="$(mktemp -u "${TMPDIR:-/tmp}/tv-remote.XXXXXX")"
+mkfifo "${FIFO}" || exit 1
+
+cleanup() {
+  exec 3>&- 2>/dev/null || true
+  kill "${ADB_PID:-0}" 2>/dev/null || true
+  rm -f "${FIFO}"
+}
+trap cleanup EXIT
+
+"${ADB_BIN}" -s "${SERIAL}" shell \
+  "CLASSPATH=/data/local/tmp/tvkey.dex app_process /system/bin com.neo.tvkey.Main" \
+  < "${FIFO}" >/dev/null 2>&1 &
+ADB_PID=$!
+exec 3> "${FIFO}"
+
+send_code() {
+  printf '%s\n' "$1" >&3 2>/dev/null || return 1
+}
+
+STTY_SAVED="$(stty -g)"
+restore_tty() { stty "${STTY_SAVED}" 2>/dev/null || true; }
+trap 'restore_tty; cleanup' EXIT
+trap 'restore_tty; cleanup; exit 130' INT TERM HUP
+
+stty -echo -icanon min 1 time 0
+
+read_key() {
+  local c1 c2 c3
+  IFS= read -rsn1 c1 || return 1
+  case "${c1}" in
+    $'\e')
+      # 方向键是 ESC [ A/B/C/D；单独 Esc 是“返回”。
+      # bash 3.2 的 read -t 只支持整数，这里用 stty time 做个 0.1s 超时。
+      stty min 0 time 1
+      IFS= read -rsn1 c2
+      if [ "${c2}" = "[" ]; then
+        IFS= read -rsn1 c3
+        stty min 1 time 0
+        case "${c3}" in
+          A) echo up ;; B) echo down ;; C) echo right ;; D) echo left ;;
+          *) echo "" ;;
+        esac
+      else
+        stty min 1 time 0
+        echo back
+      fi
+      ;;
+    $'\r'|$'\n') echo ok ;;
+    $'\x7f'|$'\x08') echo back ;;
+    ' ') echo play ;;
+    m|M) echo menu ;;
+    p|P) echo power ;;
+    h|H) echo home ;;
+    +|=) echo volup ;;
+    -|_) echo voldown ;;
+    [0-9]) echo "$c1" ;;
+    q|Q) return 2 ;;
+    *) echo "" ;;
+  esac
+}
+
+label_of() {
+  case "$1" in
+    up) echo "↑ 上" ;; down) echo "↓ 下" ;; left) echo "← 左" ;; right) echo "→ 右" ;;
+    ok) echo "OK" ;; back) echo "返回" ;; menu) echo "菜单" ;; power) echo "电源" ;;
+    home) echo "主页" ;; play) echo "播放/暂停" ;; volup) echo "音量+" ;;
+    voldown) echo "音量-" ;; [0-9]) echo "数字 $1" ;; *) echo "$1" ;;
+  esac
+}
+
+printf '\033[1m电视遥控器\033[0m  %s\n' "${TV_IP}"
+printf '  方向键 · Enter=OK · Backspace/Esc=返回 · m=菜单 · p=电源 · h=主页 · 空格=播放/暂停 · +/-=音量\n'
+printf '  q 退出。电源键会真的关/开电视。\n\n'
+
+while :; do
+  key="$(read_key)"; rc=$?
+  [ "${rc}" -eq 2 ] && break
+  [ "${rc}" -ne 0 ] && break
+  [ -z "${key}" ] && continue
+  code="$(name_to_code "${key}")" || continue
+  if ! send_code "${code}"; then
+    printf '✘ 注入失败：helper 退出（重新运行 tv-remote）\n'
+    break
+  fi
+  printf '\r\033[K→ %s\n' "$(label_of "${key}")"
+done

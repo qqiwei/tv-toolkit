@@ -1,0 +1,14 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+dist/
+__pycache__/
+*.pyc
+audio-relay/.build/
+tools/tvkey/build/

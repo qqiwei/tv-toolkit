@@ -1,0 +1,12 @@
+# tv-toolkit 配置示例
+# 复制到 ~/.config/tv-toolkit/config 后按需修改；环境变量可覆盖这里的值
+#
+# TV_HOST=auto   自动局域网发现（推荐）；也可写死 IP（示例 192.168.1.10）。
+#                注意电视 IP 由 DHCP 动态分配、会变，写死前先在路由器做 MAC 静态绑定，
+#                否则地址漂移后工具会因身份校验失败而丢弃这个缓存地址。
+TV_HOST=auto
+TV_ADB_PORT=5555
+TV_SSH_PORT=2222
+TV_SSH_USER=root
+TV_PUSH_DIR=/sdcard/Download
+# TV_SUBNET=192.168.1  # 可选：限定扫描网段（默认扫本机所在 /24）

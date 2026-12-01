@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# tv-sh —— 在电视上执行命令 / 进入 shell
+#
+# 通道：
+#   adb(5555)  shell 身份（uid 2000），权限最大、最稳
+#   ssh(2222)  应用身份（SimpleSSHD），adb 不可用时兜底
+#
+# 用法:
+#   tv-sh                          # 自动：adb 优先，失败退 SSH
+#   tv-sh 'pm list packages'       # 执行命令
+#   tv-sh --through=adb            # 强制 adb（不可用则报错，不静默降级）
+#   tv-sh --through=ssh 'id'       # 强制 ssh
+#   tv-sh --status                 # 查看 adb/ssh 以及 ADB Starter / SimpleSSHD 的运行情况
+#   tv-sh --recover                # 交互式：按回车拉起 ADB Starter 与 SimpleSSHD
+set -uo pipefail
+
+SELF="${BASH_SOURCE[0]:-$0}"
+while [ -L "$SELF" ]; do
+  DIR="$(cd -P "$(dirname "$SELF")" && pwd)"
+  SELF="$(readlink "$SELF")"
+  case "$SELF" in /*) ;; *) SELF="$DIR/$SELF" ;; esac
+done
+# shellcheck source=lib.sh
+. "$(cd -P "$(dirname "$SELF")" && pwd)/lib.sh"
+
+THROUGH=auto
+STATUS_ONLY=0
+RECOVER=0
+
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --through=*) THROUGH="${1#*=}"; shift ;;
+    --through) THROUGH="${2:-}"; shift 2 ;;
+    --status) STATUS_ONLY=1; shift ;;
+    --recover) RECOVER=1; shift ;;
+    --help|-?) usage ;;
+    -*) echo "tv-sh: 未知参数 $1" >&2; usage ;;
+    *) break ;;
+  esac
+done
+
+if [ "${STATUS_ONLY}" = 1 ] || [ "${RECOVER}" = 1 ]; then
+  [ $# -eq 0 ] || { echo "tv-sh: --status / --recover 不能和命令一起用" >&2; exit 1; }
+fi
+
+case "${THROUGH}" in
+  auto|adb|ssh) ;;
+  *) echo "tv-sh: --through 只能是 adb / ssh / auto（收到: ${THROUGH}）" >&2; exit 1 ;;
+esac
+
+tv_resolve "" auto
+
+ADB_BIN="$(find_adb || true)"
+adb_ok() { [ -n "${ADB_BIN}" ] && adb_ready "${TV_IP}"; }
+
+use_adb() {
+  echo "· ${TV_IP} · adb(5555) · uid=shell" >&2
+  exec "${ADB_BIN}" -s "${TV_IP}:${ADB_PORT}" shell "$@"
+}
+
+use_ssh() {
+  revive_sshd "${TV_IP}" >/dev/null 2>&1 || true
+  if ! port_open "${TV_IP}" "${SSH_PORT}"; then
+    echo "" >&2
+    echo "✘ SSH(${SSH_PORT}) 不可用。" >&2
+    echo "  · 在电视上打开 SimpleSSHD 点 Start（或先修好 adb，tv-sh 会自动拉起它）" >&2
+    echo "  · 先看状态：tv-sh --status；交互式恢复：tv-sh --recover" >&2
+    exit 3
+  fi
+  echo "· ${TV_IP} · ssh(${SSH_PORT}) · 应用身份（读为主，装/隐藏/改设置需 adb）" >&2
+  exec ssh -p "${SSH_PORT}" \
+    -o ConnectTimeout=4 \
+    -o StrictHostKeyChecking=accept-new \
+    "${SSH_USER}@${TV_IP}" "$@"
+}
+
+# 设备上执行：包状态、两个应用的进程、adbd 端口探测（只读）。
+# 注意：init.svc.adbd 是 init 自己的备忘录，可能是陈旧值（实测在这台 ROM 上长期停在
+# stopping，而 adbd 其实一直在监听）；"端口是否真的 LISTEN"才是判据，所以这里同时探测。
+ADB_PORT_HEX="$(printf '%04X' "${ADB_PORT}")"
+HEALTH_SCRIPT='
+  pkg=$(pm path com.neo.adbstarter 2>/dev/null | head -n 1)
+  pid=$(ps | grep -i "[c]om.neo.adbstarter" | head -n 1)
+  sshd=$(ps | grep -i "[o]rg.galexander.sshd" | head -n 1)
+  listen=$(netstat -ln 2>/dev/null | grep -c ":'"${ADB_PORT}"' .*LISTEN")
+  [ "${listen:-0}" = 0 ] && listen=$(grep -c "00000000:'"${ADB_PORT_HEX}"' 00000000:0000 0A" /proc/net/tcp 2>/dev/null)
+  printf "pkg=%s\n" "$pkg"
+  printf "starter=%s\n" "$pid"
+  printf "sshd=%s\n" "$sshd"
+  printf "listen=%s\n" "${listen:-0}"
+  printf "adbd=%s\n" "$(getprop init.svc.adbd)"
+'
+
+tv_probe_channel() {
+  if adb_ok; then
+    "${ADB_BIN}" -s "${TV_IP}:${ADB_PORT}" shell "${HEALTH_SCRIPT}" 2>/dev/null
+  elif port_open "${TV_IP}" "${SSH_PORT}"; then
+    ssh -p "${SSH_PORT}" -o BatchMode=yes -o ConnectTimeout=4 \
+      -o StrictHostKeyChecking=accept-new "${SSH_USER}@${TV_IP}" \
+      "${HEALTH_SCRIPT}" 2>/dev/null
+  fi
+}
+
+tv_status() {
+  local name port state line probe
+  echo "· 电视 ${TV_IP}（来源 ${TV_SRC}）" >&2
+  for name in adb ssh; do
+    case "${name}" in
+      adb) port="${ADB_PORT}" ;;
+      ssh) port="${SSH_PORT}" ;;
+    esac
+    if port_open "${TV_IP}" "${port}"; then state=open; else state=closed; fi
+    printf '  %-5s(%s)  %s\n' "${name}" "${port}" "${state}" >&2
+  done
+
+  probe="$(tv_probe_channel)"
+  if [ -z "${probe}" ]; then
+    echo "  应用状态: adb/ssh 都查不了（先打开 ADB Starter 或 SimpleSSHD）" >&2
+    return 0
+  fi
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    case "${line}" in
+      pkg=package:*) printf '  ADB Starter   已安装: %s\n' "${line#pkg=package:}" >&2 ;;
+      pkg=*) printf '  ADB Starter   未安装\n' >&2 ;;
+      starter=*)
+        if [ -n "${line#starter=}" ]; then
+          printf '  ADB Starter   运行: %s\n' "${line#starter=}" >&2
+        else
+          printf '  ADB Starter   未运行（正常：一键工具，用完即退）\n' >&2
+        fi
+        ;;
+      sshd=*)
+        if [ -n "${line#sshd=}" ]; then
+          printf '  SimpleSSHD    运行: %s\n' "${line#sshd=}" >&2
+        else
+          printf '  SimpleSSHD    未运行（进程不存在）\n' >&2
+        fi
+        ;;
+      listen=*)
+        if [ "${line#listen=}" -ge 1 ] 2>/dev/null; then
+          printf '  %s 监听    是（网络 ADB 可用）\n' "${ADB_PORT}" >&2
+        else
+          printf '  %s 监听    否（网络 ADB 不可用）\n' "${ADB_PORT}" >&2
+        fi
+        ;;
+      adbd=*) printf '  init 记录     %s（仅参考，可能陈旧）\n' "${line#adbd=}" >&2 ;;
+    esac
+  done <<EOF
+${probe}
+EOF
+}
+
+tv_recover() {
+  echo "· 电视 ${TV_IP}；将执行：" >&2
+  printf '    %s\n' "am start --user 0 -n com.neo.adbstarter/.MainActivity" >&2
+  printf '    %s\n' "am broadcast --user 0 -n org.galexander.sshd/.StartReceiver -a org.galexander.sshd.START" >&2
+
+  if ! adb_ok && ! port_open "${TV_IP}" "${SSH_PORT}"; then
+    echo "✘ 没有可用通道：请先在电视上打开 ADB Starter 或 SimpleSSHD。" >&2
+    exit 3
+  fi
+  if [ -t 0 ]; then
+    printf '按回车执行，其他任意键取消: ' >&2
+    IFS= read -r answer || answer="x"
+    [ -z "${answer}" ] || { echo "已取消" >&2; return 0; }
+  else
+    echo "（非交互环境：请手动执行上面的命令）" >&2
+    return 1
+  fi
+
+  if adb_ok; then
+    "${ADB_BIN}" -s "${TV_IP}:${ADB_PORT}" shell \
+      "am start --user 0 -n com.neo.adbstarter/.MainActivity" >/dev/null 2>&1
+    "${ADB_BIN}" -s "${TV_IP}:${ADB_PORT}" shell \
+      "am broadcast --user 0 -n org.galexander.sshd/.StartReceiver -a org.galexander.sshd.START" >/dev/null 2>&1
+  else
+    if ! ssh -p "${SSH_PORT}" -o BatchMode=yes -o ConnectTimeout=4 \
+        -o StrictHostKeyChecking=accept-new "${SSH_USER}@${TV_IP}" \
+        "am start --user 0 -n com.neo.adbstarter/.MainActivity >/dev/null 2>&1; am broadcast --user 0 -n org.galexander.sshd/.StartReceiver -a org.galexander.sshd.START >/dev/null 2>&1"; then
+      echo "✘ SSH 无法免密登录：先跑 tools/restore-ssh-key.sh" >&2
+      return 1
+    fi
+  fi
+
+  sleep 3
+  echo "· 执行后：" >&2
+  tv_status
+  port_open "${TV_IP}" "${ADB_PORT}" || port_open "${TV_IP}" "${SSH_PORT}"
+}
+
+if [ "${STATUS_ONLY}" = 1 ]; then
+  tv_status
+  exit 0
+fi
+if [ "${RECOVER}" = 1 ]; then
+  tv_recover
+  exit $?
+fi
+
+case "${THROUGH}" in
+  adb)
+    if adb_ok; then
+      use_adb "$@"
+    fi
+    echo "" >&2
+    echo "✘ 指定了 --through=adb，但 adb(${ADB_PORT}) 不可用。" >&2
+    echo "  · 先跑 tools/adb-bringup.sh，或改用 --through=ssh" >&2
+    exit 3
+    ;;
+  ssh)
+    use_ssh "$@"
+    ;;
+  auto)
+    if adb_ok; then
+      use_adb "$@"
+    fi
+    echo "· ${TV_IP} · adb 不可用，尝试 SSH(${SSH_PORT})…" >&2
+    use_ssh "$@"
+    ;;
+esac
